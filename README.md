@@ -12,6 +12,16 @@
 - [docs/GAME_FLOW.md](/D:/develop/limitless-world-agent/docs/GAME_FLOW.md)
 - [docs/KNOWLEDGE_BASE.md](/D:/develop/limitless-world-agent/docs/KNOWLEDGE_BASE.md)
 
+## 界面预览
+
+### 世界选择页
+
+![世界选择页](docs/images/world-select.png)
+
+### 游戏进行页
+
+![游戏进行页](docs/images/gameplay.png)
+
 ## 当前支持的小说
 
 目前仓库中的 `book/` 目录已提供这些小说原文，可直接构建知识库并游玩：
