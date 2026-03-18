@@ -1,0 +1,51 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtualenv
+backend/.venv/
+
+# Node / frontend build
+frontend/node_modules/
+frontend/dist/
+
+# Environment / local overrides
+.env
+.env.*
+backend/.env
+backend/.env.*
+frontend/.env
+frontend/.env.*
+backend/app/config/models.local.json
+backend/app/config/models.override.json
+backend/app/config/models.json
+
+# Runtime data
+backend/app/data/sessions.json
+backend/app/data/player_history.json
+backend/app/data/memories/
+
+# Logs / diagnostics
+backend/app/data/preprocess_diagnostics.log
+backend/app/logs/
+*.log
+
+# Generated knowledge artifacts
+backend/app/data/rebuild_artifacts/*/chunk_summaries.ndjson
+backend/app/data/rebuild_artifacts/*/condensed.json
+backend/app/data/rebuild_artifacts/*/synthesis.json
+
+# Local temp files
+*.tmp
+*.temp
