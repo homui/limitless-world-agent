@@ -205,6 +205,35 @@ class SelectionMixin:
             score += 4
         return score
 
+    def _stage_diverse_window_shortlist(
+        self,
+        ranked_windows: List[EventWindow],
+        event_lookup: Dict[str, EventTemplate],
+        *,
+        per_stage: int,
+        overall_limit: int,
+    ) -> List[EventWindow]:
+        buckets: Dict[str, List[EventWindow]] = {"early": [], "mid": [], "late": [], "other": []}
+        for window in ranked_windows:
+            event = event_lookup.get(window.event_id)
+            stage = str((window.story_stage or getattr(event, "stage", "") or "")).strip().lower()
+            if stage not in buckets:
+                stage = "other"
+            buckets[stage].append(window)
+        shortlist: List[EventWindow] = []
+        for stage in ("early", "mid", "late", "other"):
+            shortlist.extend(buckets[stage][:per_stage])
+        if len(shortlist) < overall_limit:
+            seen = {item.window_id for item in shortlist}
+            for window in ranked_windows:
+                if window.window_id in seen:
+                    continue
+                shortlist.append(window)
+                seen.add(window.window_id)
+                if len(shortlist) >= overall_limit:
+                    break
+        return shortlist[:overall_limit]
+
     def _context_from_event_window(self, window: EventWindow, event: EventTemplate, knowledge: NovelKnowledge) -> Dict[str, Any]:
         recommended = dedupe(window.recommended_actions or event.suggested_opening_actions)[:4]
         return {
@@ -238,8 +267,19 @@ class SelectionMixin:
             key=lambda item: self._window_score(knowledge, item, event_lookup[item.event_id]),
             reverse=True,
         )
-        shortlist = ranked[: min(10, len(ranked))]
-        weights = [self._window_score(knowledge, item, event_lookup[item.event_id]) for item in shortlist]
+        shortlist = self._stage_diverse_window_shortlist(
+            ranked,
+            event_lookup,
+            per_stage=4,
+            overall_limit=min(18, len(ranked)),
+        )
+        weights = []
+        for item in shortlist:
+            event = event_lookup[item.event_id]
+            base_score = self._window_score(knowledge, item, event)
+            stage = str((item.story_stage or event.stage or "")).strip().lower()
+            stage_bonus = {"early": 1.0, "mid": 1.05, "late": 1.12}.get(stage, 1.0)
+            weights.append(max(1.0, base_score * stage_bonus))
         selected = random.choices(shortlist, weights=weights, k=1)[0]
         event = event_lookup[selected.event_id]
         log_runtime(
@@ -258,9 +298,67 @@ class SelectionMixin:
         anchor_ids = dedupe(list(context.get("anchor_chunk_ids", [])) + list(context.get("source_chunk_ids", [])) + list(event.source_chunk_ids))
         if not anchor_ids:
             return []
-        expanded_ids = self._expand_chunk_window_with_budget(knowledge, anchor_ids, min_chars=5600, max_chunks=14, radius=6)
         chunk_order = self._chunk_order_map(knowledge)
-        ordered_ids = sorted(dedupe(expanded_ids or anchor_ids), key=lambda item: chunk_order.get(item, 10**9))
+        ordered_anchor_ids = sorted(dedupe(anchor_ids), key=lambda item: chunk_order.get(item, 10**9))
+        if len(ordered_anchor_ids) > 6:
+            slices = [ordered_anchor_ids[: len(ordered_anchor_ids) // 3 or 1]]
+            middle_start = len(ordered_anchor_ids) // 3
+            middle_end = max(middle_start + 1, (len(ordered_anchor_ids) * 2) // 3)
+            slices.append(ordered_anchor_ids[middle_start:middle_end])
+            slices.append(ordered_anchor_ids[middle_end:])
+            sampled_anchor_ids: List[str] = []
+            for group in slices:
+                pool = [item for item in group if item]
+                if pool:
+                    sampled_anchor_ids.append(random.choice(pool))
+            if random.random() < 0.45:
+                extras = [item for item in ordered_anchor_ids if item not in sampled_anchor_ids]
+                if extras:
+                    sampled_anchor_ids.append(random.choice(extras))
+        else:
+            sampled_anchor_ids = ordered_anchor_ids
+        primary_ids = self._expand_chunk_window_with_budget(
+            knowledge,
+            sampled_anchor_ids or ordered_anchor_ids,
+            min_chars=3200,
+            max_chunks=8,
+            radius=3,
+        )
+        wider_ids = self._expand_chunk_window_with_budget(
+            knowledge,
+            ordered_anchor_ids,
+            min_chars=5600,
+            max_chunks=14,
+            radius=6,
+        )
+        selected_ids = list(primary_ids)
+        remaining_ids = [
+            chunk_id
+            for chunk_id in sorted(dedupe(wider_ids), key=lambda item: chunk_order.get(item, 10**9))
+            if chunk_id not in selected_ids
+        ]
+        if remaining_ids:
+            anchor_orders = [chunk_order.get(item, 10**9) for item in sampled_anchor_ids or ordered_anchor_ids]
+            weighted_candidates: List[tuple[float, str]] = []
+            for chunk_id in remaining_ids:
+                order = chunk_order.get(chunk_id, 10**9)
+                distance = min((abs(order - anchor_order) for anchor_order in anchor_orders), default=0)
+                weight = 1.0 + min(6.0, distance / 8.0)
+                if random.random() < 0.18:
+                    weight *= 1.35
+                weighted_candidates.append((weight, chunk_id))
+            extra_count = 1 if len(primary_ids) >= 4 else 2
+            extra_count = min(extra_count, len(weighted_candidates))
+            if extra_count > 0:
+                picks = random.choices(
+                    [item[1] for item in weighted_candidates],
+                    weights=[item[0] for item in weighted_candidates],
+                    k=extra_count,
+                )
+                for chunk_id in picks:
+                    if chunk_id not in selected_ids:
+                        selected_ids.append(chunk_id)
+        ordered_ids = sorted(dedupe(selected_ids or wider_ids or ordered_anchor_ids), key=lambda item: chunk_order.get(item, 10**9))
         blocks: List[EventSourceBlock] = []
         total_chars = 0
         for chunk_id in ordered_ids:
@@ -517,8 +615,22 @@ class SelectionMixin:
         if not candidates:
             return self._select_event_and_context_windows_weighted(knowledge)
         candidates.sort(key=lambda item: item[3], reverse=True)
-        shortlist = candidates[: min(8, len(candidates))]
-        chosen_node, chosen_window, chosen_event, _ = random.choices(shortlist, weights=[item[3] for item in shortlist], k=1)[0]
+        shortlist: List[tuple[Any, EventWindow, EventTemplate, int]] = []
+        seen_stages: Dict[str, int] = {}
+        for item in candidates:
+            stage = str((item[1].story_stage or item[2].stage or "")).strip().lower() or "other"
+            count = seen_stages.get(stage, 0)
+            if count < 4 or len(shortlist) < 8:
+                shortlist.append(item)
+                seen_stages[stage] = count + 1
+            if len(shortlist) >= min(14, len(candidates)):
+                break
+        weights = []
+        for _, _, event, score in shortlist:
+            stage = str((event.stage or "")).strip().lower()
+            stage_bonus = {"early": 1.0, "mid": 1.04, "late": 1.1}.get(stage, 1.0)
+            weights.append(max(1.0, score * stage_bonus))
+        chosen_node, chosen_window, chosen_event, _ = random.choices(shortlist, weights=weights, k=1)[0]
         context = self._context_from_event_window(chosen_window, chosen_event, knowledge)
         context.update(self._history_context(knowledge, chosen_event))
         log_runtime(
